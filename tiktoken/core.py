@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
 
 from tiktoken import _tiktoken
@@ -171,9 +170,15 @@ class Encoding:
         [[31373, 995], [11274, 16390, 995]]
         ```
         """
-        encoder = functools.partial(self.encode_ordinary)
-        with ThreadPoolExecutor(num_threads) as e:
-            return list(e.map(encoder, text))
+        _check_num_threads(num_threads)
+        if not isinstance(text, (list, tuple)):
+            text = list(text)
+        try:
+            return self._core_bpe.encode_ordinary_batch(text, num_threads)
+        except UnicodeEncodeError:
+            # Rare case: some text contains lone surrogates. Fall back to the
+            # per-item path, which applies the same fixup as `encode_ordinary`.
+            return [self.encode_ordinary(t) for t in text]
 
     def encode_batch(
         self,
@@ -199,11 +204,24 @@ class Encoding:
         if not isinstance(disallowed_special, frozenset):
             disallowed_special = frozenset(disallowed_special)
 
-        encoder = functools.partial(
-            self.encode, allowed_special=allowed_special, disallowed_special=disallowed_special
-        )
-        with ThreadPoolExecutor(num_threads) as e:
-            return list(e.map(encoder, text))
+        _check_num_threads(num_threads)
+        if not isinstance(text, (list, tuple)):
+            text = list(text)
+        try:
+            return self._core_bpe.encode_batch(
+                text, allowed_special, list(disallowed_special), num_threads
+            )
+        except _tiktoken.DisallowedSpecialTokenError as e:
+            raise_disallowed_special_token(e.args[0])
+        except UnicodeEncodeError:
+            # Rare case: some text contains lone surrogates. Fall back to the
+            # per-item path, which applies the same fixup as `encode`.
+            encoder = functools.partial(
+                self.encode,
+                allowed_special=allowed_special,
+                disallowed_special=disallowed_special,
+            )
+            return list(map(encoder, text))
 
     def encode_with_unstable(
         self,
@@ -338,16 +356,22 @@ class Encoding:
         self, batch: Sequence[Sequence[int]], *, errors: str = "replace", num_threads: int = 8
     ) -> list[str]:
         """Decodes a batch (list of lists of tokens) into a list of strings."""
-        decoder = functools.partial(self.decode, errors=errors)
-        with ThreadPoolExecutor(num_threads) as e:
-            return list(e.map(decoder, batch))
+        _check_num_threads(num_threads)
+        if not isinstance(batch, (list, tuple)):
+            batch = list(batch)
+        return [
+            b.decode("utf-8", errors=errors)
+            for b in self._core_bpe.decode_bytes_batch(batch, num_threads)
+        ]
 
     def decode_bytes_batch(
         self, batch: Sequence[Sequence[int]], *, num_threads: int = 8
     ) -> list[bytes]:
         """Decodes a batch (list of lists of tokens) into a list of bytes."""
-        with ThreadPoolExecutor(num_threads) as e:
-            return list(e.map(self.decode_bytes, batch))
+        _check_num_threads(num_threads)
+        if not isinstance(batch, (list, tuple)):
+            batch = list(batch)
+        return self._core_bpe.decode_bytes_batch(batch, num_threads)
 
     # ====================
     # Miscellaneous
@@ -426,6 +450,11 @@ class Encoding:
             self.__dict__ = tiktoken.registry.get_encoding(value).__dict__
             return
         self.__init__(**value)
+
+
+def _check_num_threads(num_threads: int) -> None:
+    if num_threads < 1:
+        raise ValueError("num_threads must be at least 1")
 
 
 @functools.lru_cache(maxsize=128)
