@@ -4,11 +4,11 @@ use pyo3::{
     IntoPyObjectExt, PyResult, exceptions,
     prelude::*,
     pybacked::PyBackedStr,
-    types::{PyBytes, PyList},
+    types::{PyBytes, PyList, PyString},
 };
 use rustc_hash::FxHashMap as HashMap;
 
-use crate::{CoreBPE, Rank, byte_pair_encode};
+use crate::{CoreBPE, DecodeWithOffsetsError, Rank, byte_pair_encode};
 
 #[pymethods]
 impl CoreBPE {
@@ -159,6 +159,33 @@ impl CoreBPE {
             Ok(bytes) => Ok(PyBytes::new(py, &bytes).into()),
             Err(e) => Err(pyo3::exceptions::PyKeyError::new_err(format!("{}", e))),
         }
+    }
+
+    /// Decodes tokens into `(text, offsets)` in a single native pass.
+    ///
+    /// This mirrors `Encoding.decode_with_offsets`: decoding raises `KeyError` for an
+    /// unknown token and `UnicodeDecodeError` for bytes that are not valid UTF-8, with
+    /// the same messages as the pure-Python path.
+    fn decode_with_offsets<'py>(
+        &self,
+        py: Python<'py>,
+        tokens: Vec<Rank>,
+    ) -> PyResult<(Bound<'py, PyString>, Bound<'py, PyList>)> {
+        let decoded = match py.detach(|| self.decode_bytes_with_offsets(&tokens)) {
+            Ok(decoded) => decoded,
+            Err(DecodeWithOffsetsError::Key(e)) => {
+                return Err(pyo3::exceptions::PyKeyError::new_err(e.token.to_string()));
+            }
+            Err(DecodeWithOffsetsError::EmptyToken) => {
+                return Err(pyo3::exceptions::PyIndexError::new_err("index out of range"));
+            }
+        };
+
+        // `PyString::from_bytes` performs the strict UTF-8 decode, producing the same
+        // `UnicodeDecodeError` as `bytes.decode("utf-8", errors="strict")`.
+        let text = PyString::from_bytes(py, &decoded.bytes)?;
+        let offsets = PyList::new(py, decoded.offsets)?;
+        Ok((text, offsets))
     }
 
     fn decode_single_token_bytes(&self, py: Python, token: Rank) -> PyResult<Py<PyBytes>> {

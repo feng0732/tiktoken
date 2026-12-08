@@ -287,6 +287,31 @@ impl std::fmt::Display for DecodeKeyError {
 
 impl std::error::Error for DecodeKeyError {}
 
+/// Decodes a token list into bytes together with the start offset of every token.
+///
+/// The offsets are the character indices reported by Python's `decode_with_offsets`,
+/// i.e. the index of the first character containing bytes from that token. The bytes
+/// are the same as [`CoreBPE::decode_bytes`] would return, so UTF-8 validation is left
+/// to the caller (the Python layer converts the bytes to `str` and therefore reports
+/// exactly the same `UnicodeDecodeError` as `decode(..., errors="strict")`).
+///
+/// The work is done in a single pass: while concatenating the token bytes we also count
+/// UTF-8 leading bytes. That makes this O(total bytes) instead of O(tokens * prefix length).
+#[derive(Debug)]
+pub struct DecodedBytesWithOffsets {
+    pub bytes: Vec<u8>,
+    pub offsets: Vec<usize>,
+}
+
+#[derive(Debug)]
+pub enum DecodeWithOffsetsError {
+    /// A token id is not in the vocabulary.
+    Key(DecodeKeyError),
+    /// A token decoded to zero bytes; the historical Python implementation indexed
+    /// `token[0]` unconditionally and raised `IndexError`.
+    EmptyToken,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodeError {
     pub message: String,
@@ -355,6 +380,65 @@ impl CoreBPE {
             ret.extend(token_bytes);
         }
         Ok(ret)
+    }
+
+    /// Looks up the bytes of a single token, mergeable tokens first.
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
+    fn decode_token_bytes(&self, token: Rank) -> Option<&Vec<u8>> {
+        match self.decoder.get(&token) {
+            Some(bytes) => Some(bytes),
+            None => self.special_tokens_decoder.get(&token),
+        }
+    }
+
+    /// Decodes tokens into bytes plus the character offset of every token.
+    ///
+    /// Offsets match Python's historical `decode_with_offsets` byte-walking loop:
+    ///
+    /// ```text
+    /// offsets.append(max(0, text_len - (0x80 <= token[0] < 0xC0)))
+    /// text_len += count of bytes in token that are not 0x80..=0xBF
+    /// ```
+    ///
+    /// A token that starts with a UTF-8 continuation byte contributes bytes to the
+    /// character started by the previous token, so its offset is the previous character
+    /// index (the `- 1`, clamped at 0). This loop, and therefore this implementation,
+    /// never advances `text_len` for a leading continuation byte, which is why a token
+    /// made entirely of continuation bytes yields `max(0, text_len - 1)`.
+    ///
+    /// Everything runs in one pass and the key lookup errors out on the first offending
+    /// token, in list order, exactly like `decode_bytes`.
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
+    fn decode_bytes_with_offsets(
+        &self,
+        tokens: &[Rank],
+    ) -> Result<DecodedBytesWithOffsets, DecodeWithOffsetsError> {
+        let mut bytes = Vec::with_capacity(tokens.len() * 2);
+        let mut offsets = Vec::with_capacity(tokens.len());
+        let mut text_len: usize = 0;
+        for &token in tokens {
+            let token_bytes = self
+                .decode_token_bytes(token)
+                .ok_or(DecodeWithOffsetsError::Key(DecodeKeyError { token }))?;
+            // `token[0]` in the historical Python loop. A vocabulary token always decodes
+            // to at least one byte; if one did not, Python raised IndexError first.
+            let first = *token_bytes
+                .first()
+                .ok_or(DecodeWithOffsetsError::EmptyToken)?;
+            let starts_with_continuation = 0x80u8 <= first && first < 0xC0;
+            let offset = if starts_with_continuation {
+                text_len.saturating_sub(1)
+            } else {
+                text_len
+            };
+            offsets.push(offset);
+            text_len += token_bytes
+                .iter()
+                .filter(|&&b| !(0x80 <= b && b < 0xC0))
+                .count();
+            bytes.extend(token_bytes);
+        }
+        Ok(DecodedBytesWithOffsets { bytes, offsets })
     }
 
     pub fn encode_ordinary(&self, text: &str) -> Vec<Rank> {

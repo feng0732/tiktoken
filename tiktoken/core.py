@@ -322,17 +322,12 @@ class Encoding:
         >>> enc.decode_with_offsets([31373, 995])
         ('hello world', [0, 5])
         """
-        token_bytes = self.decode_tokens_bytes(tokens)
-
-        text_len = 0
-        offsets = []
-        for token in token_bytes:
-            offsets.append(max(0, text_len - (0x80 <= token[0] < 0xC0)))
-            text_len += sum(1 for c in token if not 0x80 <= c < 0xC0)
-
-        # TODO: assess correctness for errors="ignore" and errors="replace"
-        text = b"".join(token_bytes).decode("utf-8", errors="strict")
-        return text, offsets
+        if not hasattr(tokens, "__len__") and hasattr(tokens, "__iter__"):
+            # The previous pure-Python implementation only iterated over `tokens`, so
+            # one-shot iterables (generators, iterators) were accepted. Materialise
+            # them once so the native path, which requires a sequence, can decode them.
+            tokens = list(tokens)  # type: ignore[arg-type]
+        return self._core_bpe.decode_with_offsets(tokens)
 
     def decode_batch(
         self, batch: Sequence[Sequence[int]], *, errors: str = "replace", num_threads: int = 8
